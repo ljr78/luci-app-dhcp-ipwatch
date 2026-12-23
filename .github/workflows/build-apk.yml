@@ -1,0 +1,50 @@
+name: build-apk
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取 apk-tools 3.x
+        run: |
+          set -e
+          curl -sLO https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.13-r0.apk
+          tar -xzf apk-tools-static-3.0.13-r0.apk sbin/apk.static 2>/dev/null \
+            || tar -xzf apk-tools-static-3.0.13-r0.apk
+          sudo cp sbin/apk.static /usr/local/bin/apk3
+          sudo chmod 755 /usr/local/bin/apk3
+          apk3 --version
+
+      - name: 打包
+        run: |
+          set -e
+          sh build.sh
+          ls -l out
+
+      - name: 发布到 Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          VER=$(sed -n 's/^VER=//p' build.sh)
+          APK=$(ls out/*.apk)
+          if gh release view "v$VER" >/dev/null 2>&1; then
+            gh release upload "v$VER" "$APK" --clobber
+          else
+            gh release create "v$VER" "$APK" \
+              --title "luci-app-dhcp-ipwatch $VER" \
+              --notes "OpenWrt 25.12+（apk 包管理器）LuCI 插件，noarch，x86 / ARM 路由器通用。
+
+安装：\`apk add --allow-untrusted ./luci-app-dhcp-ipwatch-$VER.apk\`，然后 \`/etc/init.d/rpcd restart\`、\`/etc/init.d/dhcp-ipwatch enable && /etc/init.d/dhcp-ipwatch restart\`。
+
+详见 [README](https://github.com/ljr78/luci-app-dhcp-ipwatch#readme)。"
+          fi
