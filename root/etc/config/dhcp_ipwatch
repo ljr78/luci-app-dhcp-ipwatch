@@ -1,0 +1,5 @@
+config dhcp_ipwatch 'main'
+	option enabled '1'
+	option lease_file '/tmp/dhcp.leases'
+	option poll_interval '3'
+	option save_interval '14400'

@@ -1,0 +1,15 @@
+{
+	"luci-app-dhcp-ipwatch": {
+		"description": "Grant access to DHCP IP assignment records",
+		"read": {
+			"ubus": {
+				"dhcp_ipwatch": [ "list" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"dhcp_ipwatch": [ "clear" ]
+			}
+		}
+	}
+}

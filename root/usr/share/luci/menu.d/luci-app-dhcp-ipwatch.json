@@ -1,0 +1,13 @@
+{
+	"admin/status/dhcp-ipwatch": {
+		"title": "DHCP 下发记录",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "dhcp_ipwatch/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-dhcp-ipwatch" ]
+		}
+	}
+}
