@@ -16,35 +16,38 @@ jobs:
 
       - name: 取 apk-tools 3.x
         run: |
-          set -e
-          curl -sLO https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64/apk-tools-static-3.0.13-r0.apk
-          tar -xzf apk-tools-static-3.0.13-r0.apk sbin/apk.static 2>/dev/null \
-            || tar -xzf apk-tools-static-3.0.13-r0.apk
-          sudo cp sbin/apk.static /usr/local/bin/apk3
-          sudo chmod 755 /usr/local/bin/apk3
+          set -eux
+          BASE=https://dl-cdn.alpinelinux.org/alpine/edge/main/x86_64
+          LIST=$(curl -fsSL "$BASE/")
+          F=$(printf '%s\n' "$LIST" | grep -o 'apk-tools-static-[0-9][0-9.]*-r[0-9]*\.apk' | sort -u | sort -V | tail -1)
+          echo "选用 $F"
+          curl -fsSLO "$BASE/$F"
+          tar -xzf "$F"
+          sudo install -m 755 sbin/apk.static /usr/local/bin/apk3
           apk3 --version
 
       - name: 打包
         run: |
-          set -e
+          set -eux
           sh build.sh
           ls -l out
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk
+          path: out/*.apk
 
       - name: 发布到 Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
+          set -eux
+          gh --version
           VER=$(sed -n 's/^VER=//p' build.sh)
           APK=$(ls out/*.apk)
           if gh release view "v$VER" >/dev/null 2>&1; then
             gh release upload "v$VER" "$APK" --clobber
           else
-            gh release create "v$VER" "$APK" \
-              --title "luci-app-dhcp-ipwatch $VER" \
-              --notes "OpenWrt 25.12+（apk 包管理器）LuCI 插件，noarch，x86 / ARM 路由器通用。
-
-安装：\`apk add --allow-untrusted ./luci-app-dhcp-ipwatch-$VER.apk\`，然后 \`/etc/init.d/rpcd restart\`、\`/etc/init.d/dhcp-ipwatch enable && /etc/init.d/dhcp-ipwatch restart\`。
-
-详见 [README](https://github.com/ljr78/luci-app-dhcp-ipwatch#readme)。"
+            gh release create "v$VER" "$APK" --title "luci-app-dhcp-ipwatch $VER" --notes "OpenWrt 25.12+（apk 包管理器）LuCI 插件：记录局域网每台设备最后一次拿到/续到 DHCP 地址的时间，配合静态 IP 绑定清单回收长期不在线的设备。noarch，x86 / ARM 路由器通用。安装：apk add --allow-untrusted ./$(basename "$APK")，然后 /etc/init.d/rpcd restart 与 /etc/init.d/dhcp-ipwatch enable && /etc/init.d/dhcp-ipwatch restart。详细说明见 README。"
           fi
