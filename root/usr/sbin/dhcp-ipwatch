@@ -1,0 +1,410 @@
+#!/bin/sh
+# dhcp-ipwatch - 记录每台设备最后一次拿到/续到 DHCP 地址的时间
+#
+# 用途：配合「静态 IP 绑定」管理，判断哪台设备已经长期不来了，好回收它的绑定。
+#   - 设备在线时 dnsmasq 会不断续租，续租也算一次「活跃」，时间随之刷新，
+#     所以这个时间约等于「最后一次看到这台设备」。
+#   - 时间只在内存里随时更新，落盘有节流（save_interval，默认 4 小时），
+#     另外新设备入网 / 换 IP / 正常关机时立即落盘，避免频繁写 flash。
+#   - 重启后先从 /etc/dhcp-ipwatch/hosts.db 读回记录并继续显示，
+#     开机那一刻不动老设备的时间，重启后新出现的设备再往后追加。
+#
+# 只用 busybox 一定有的工具（awk / cmp / cp / mv / grep / date / wc），
+# 不依赖 stat、cksum、sort（OpenWrt 默认 busybox 里这三个都不一定有）。
+
+DB_DIR=${DHCP_IPWATCH_DIR:-/etc/dhcp-ipwatch}
+DB="$DB_DIR/hosts.db"
+
+RUN=${DHCP_IPWATCH_RUN:-/tmp/dhcp-ipwatch}
+STATUS="$RUN/status"
+BODY="$RUN/body"         # 当前最新内容（内存态）
+SAVED="$RUN/saved"       # 上次落盘内容的副本
+SEEN="$RUN/seen"         # 上一轮租约快照：MAC / 到期时间 / IP
+BINDINGS="$RUN/bindings" # 静态绑定清单：MAC / IP / 名称
+
+TAB=$(printf '\t')
+LEASE_FILE=${DHCP_IPWATCH_LEASES:-/tmp/dhcp.leases}
+CFG_FILE=${DHCP_IPWATCH_CFG:-/etc/config/dhcp}
+POLL=${DHCP_IPWATCH_POLL:-}
+SAVE_INTERVAL=${DHCP_IPWATCH_SAVE:-}
+ENABLED=1
+BINDINGS_DIRTY=1
+BASELINE=1     # 首轮只做基线，不把「开机时已在线的设备」当成新出现
+LAST_SAVE=0
+LAST_CFG_TS=0
+LAST_CFG_SIG=
+
+load_config() {
+	if [ -n "$DHCP_IPWATCH_LEASES" ] || [ -n "$DHCP_IPWATCH_POLL" ] || [ -n "$DHCP_IPWATCH_SAVE" ]; then
+		return 0
+	fi
+	command -v uci >/dev/null 2>&1 || return 0
+	local v
+	v=$(uci -q get dhcp_ipwatch.main.enabled)
+	[ "$v" = "0" ] && ENABLED=0
+	v=$(uci -q get dhcp_ipwatch.main.lease_file)
+	[ -n "$v" ] && LEASE_FILE=$v
+	v=$(uci -q get dhcp_ipwatch.main.poll_interval)
+	[ -n "$v" ] && POLL=$v
+	v=$(uci -q get dhcp_ipwatch.main.save_interval)
+	[ -n "$v" ] && SAVE_INTERVAL=$v
+	return 0
+}
+
+[ -n "$POLL" ] || POLL=3
+case "$POLL" in ''|*[!0-9]*) POLL=3 ;; esac
+[ "$POLL" -lt 1 ] && POLL=1
+[ -n "$SAVE_INTERVAL" ] || SAVE_INTERVAL=14400
+case "$SAVE_INTERVAL" in ''|*[!0-9]*) SAVE_INTERVAL=14400 ;; esac
+[ "$SAVE_INTERVAL" -lt 60 ] && SAVE_INTERVAL=60
+
+log() {
+	logger -t dhcp-ipwatch "$*" 2>/dev/null
+}
+
+# 从磁盘读回记录（重启后的第一件事），内存副本与落盘副本对齐
+load_state() {
+	mkdir -p "$RUN" "$DB_DIR"
+	if [ -f "$DB" ]; then
+		awk '!/^#/' "$DB" > "$BODY" 2>/dev/null || : > "$BODY"
+	else
+		: > "$BODY"
+	fi
+	cp "$BODY" "$SAVED"
+	[ -f "$SEEN" ] || : > "$SEEN"
+}
+
+write_status() {
+	mkdir -p "$RUN"
+	{
+		printf 'enabled\t%s\n' "$ENABLED"
+		printf 'lease_file\t%s\n' "$LEASE_FILE"
+		printf 'poll\t%s\n' "$POLL"
+		printf 'save_interval\t%s\n' "$SAVE_INTERVAL"
+		printf 'last_scan\t%s\n' "$1"
+		printf 'last_save\t%s\n' "$LAST_SAVE"
+		printf 'pid\t%s\n' "$$"
+		printf 'db\t%s\n' "$DB"
+	} > "$STATUS.tmp" 2>/dev/null && mv "$STATUS.tmp" "$STATUS"
+}
+
+# 静态 IP 绑定清单（dnsmasq 的 host 段），配置改了才重新解析
+# 解析成功后写 bindings.ok 标记：只有标记在，才允许按绑定清单清理记录，
+# 防止 uci 读失败/解析异常时把整份记录误删。
+refresh_bindings() {
+	command -v uci >/dev/null 2>&1 || return 0
+
+	# 用「uci show dhcp 的输出是否变了」判断配置有没有改，不依赖 stat
+	uci -q show dhcp > "$RUN/dhcp.new" 2>/dev/null || { rm -f "$RUN/dhcp.new"; return 0; }
+	if [ -s "$RUN/dhcp.new" ] && [ -f "$RUN/dhcp.raw" ] && cmp -s "$RUN/dhcp.new" "$RUN/dhcp.raw"; then
+		rm -f "$RUN/dhcp.new"
+		return 0
+	fi
+	mv "$RUN/dhcp.new" "$RUN/dhcp.raw"
+
+	awk -F"'" '
+	{
+		eq = index($0, "=")
+		if (eq == 0) next
+		key = substr($0, 1, eq - 1)
+		if (NF < 2) { sec = key; next }   # 段行：dhcp.@host[0]=host（选项行一定带引号）
+		rest = substr($0, length(sec) + 2)
+		eq2 = index(rest, "=")
+		if (eq2 == 0) next
+		field = substr(rest, 1, eq2 - 1)
+		val = $2
+		if (field == "mac")        mm[sec] = mm[sec] "|" val
+		else if (field == "ip")    ip[sec] = val
+		else if (field == "name" || field == "host") { if (nm[sec] == "") nm[sec] = val }
+	}
+	END {
+		OFS = sprintf("%c", 9)
+		for (s in ip) {
+			if (mm[s] == "" || ip[s] == "") continue
+			n = split(mm[s], a, "|")
+			for (i = 1; i <= n; i++)
+				if (a[i] != "")
+					print tolower(a[i]), ip[s], nm[s]
+		}
+	}' "$RUN/dhcp.raw" > "$RUN/bindings.tmp" 2>/dev/null
+
+	# 有 host 段却没解析出任何条目，视为解析异常，不更新清单、不清理记录
+	if [ -s "$RUN/bindings.tmp" ] || ! grep -q "=host" "$RUN/dhcp.raw"; then
+		if [ -f "$BINDINGS" ] && [ -f "$RUN/bindings.ok" ] && cmp -s "$RUN/bindings.tmp" "$BINDINGS"; then
+			rm -f "$RUN/bindings.tmp"      # 清单没变，什么都不做
+		else
+			mv "$RUN/bindings.tmp" "$BINDINGS"
+			: > "$RUN/bindings.ok"
+			BINDINGS_DIRTY=1               # 清单变了：强制重算一轮记录
+		fi
+	else
+		rm -f "$RUN/bindings.tmp"
+	fi
+}
+
+# 合并「已有记录 + 上一轮快照 + 当前租约」，输出记录内容（按最后时间倒序）
+# 列：MAC  IP  主机名  最后时间
+#
+# 刷新时间的条件：新设备 / IP 变了 / 消失后又出现 / 租约被续（到期时间变长）。
+# 首轮（baseline）只建快照，对上电前就在线的老设备不改时间，保证重启不清零、不虚增。
+# 排序在 awk 里自己做，不调用 sort（OpenWrt 默认 busybox sort 不支持 -k/-t）。
+build_body() {
+	now=$1
+	: > "$RUN/seen.new"
+	rm -f "$RUN/urgent"
+
+	awk -v now="$now" -v oldfile="$BODY" -v seenfile="$SEEN" \
+	    -v boundfile="$BOUNDARG" -v prune="$PRUNE" \
+	    -v seennew="$RUN/seen.new" -v urgent="$RUN/urgent" -v baseline="$BASELINE" '
+	BEGIN { OFS = sprintf("%c", 9) }
+
+	function add(m, ip, host, last) {
+		if (m in rid) return
+		rid[m] = 1; rip[m] = ip; rhost[m] = host; rlast[m] = last
+	}
+
+	FILENAME == oldfile {
+		if ($0 ~ /^#/) next
+		if (split($0, f, "\t") < 1 || f[1] == "") next
+		o_ip[f[1]] = f[2]; o_host[f[1]] = f[3]; o_last[f[1]] = f[4]
+		o_seen[f[1]] = 1
+		next
+	}
+	FILENAME == seenfile {
+		if ($0 == "") next
+		split($0, g, "\t")
+		if (g[1] != "") s_exp[g[1]] = g[2] + 0
+		next
+	}
+	FILENAME == boundfile {
+		if ($0 == "") next
+		split($0, h, "\t")
+		if (h[1] != "") bound[h[1]] = 1
+		next
+	}
+	{
+		exp_at = $1 + 0
+		mac = tolower($2)
+		ip = $3
+		host = $4
+		if (mac == "" || ip == "") next
+		if (mac in cur) next
+		cur[mac] = 1
+		print mac, exp_at, ip > seennew
+
+		if (mac in o_seen) {
+			last = o_last[mac] + 0
+			if (o_ip[mac] != ip) {                 # 换了 IP：重新分配
+				last = now
+				print mac > urgent
+			}
+			else if (baseline + 0 == 1) {          # 开机首轮：保留历史时间
+			}
+			else if (!(mac in s_exp)) {            # 消失后又出现
+				last = now
+			}
+			else if (exp_at > s_exp[mac]) {        # 续租：设备还在
+				last = now
+			}
+			if (host == "" || host == "*") host = o_host[mac]
+		}
+		else {                                     # 新设备
+			last = now
+			print mac > urgent
+		}
+		if (host == "*") host = ""
+		if (prune + 0 == 1 && !(mac in bound)) {   # 绑定已被删除：记录一并清掉
+			print mac > urgent
+			next
+		}
+		add(mac, ip, host, last)
+	}
+	END {
+		for (m in o_seen) {
+			if (m in cur) continue
+			if (prune + 0 == 1 && !(m in bound)) {   # 绑定已删除的旧记录同样清理
+				print m > urgent
+				continue
+			}
+			add(m, o_ip[m], o_host[m], o_last[m])
+		}
+
+		# 按最后时间倒序，时间相同按 MAC 兜底（插入排序，条目很少）
+		n = 0
+		for (m in rid) order[++n] = m
+		for (i = 2; i <= n; i++) {
+			v = order[i]; j = i - 1
+			while (j >= 1 && (rlast[order[j]] + 0 < rlast[v] + 0 ||
+			       (rlast[order[j]] + 0 == rlast[v] + 0 && order[j] > v))) {
+				order[j + 1] = order[j]; j--
+			}
+			order[j + 1] = v
+		}
+		for (i = 1; i <= n; i++) {
+			m = order[i]
+			print m, rip[m], rhost[m], rlast[m]
+		}
+	}
+	' "$BODY" "$SEEN" "$BOUNDARG" "$LEASE_FILE" 2>/dev/null
+}
+
+persist() {
+	now=$(date +%s)
+	mkdir -p "$DB_DIR"
+	{
+		printf '#saved_at\t%s\n' "$now"
+		cat "$BODY"
+	} > "$DB.tmp" && mv "$DB.tmp" "$DB" && cp "$BODY" "$SAVED"
+	LAST_SAVE=$now
+}
+
+scan_once() {
+	now=$(date +%s)
+	mkdir -p "$RUN" "$DB_DIR"
+
+	# 记录被清空/外部改动过：重新读盘
+	if [ -f "$RUN/reload" ]; then
+		rm -f "$RUN/reload"
+		load_state
+	fi
+
+	refresh_bindings
+	BINDINGS_DIRTY=0
+	# 只有绑定清单解析成功过，才允许按清单清理记录
+	if [ -f "$RUN/bindings.ok" ] && [ -f "$BINDINGS" ]; then
+		PRUNE=1
+		BOUNDARG=$BINDINGS
+	else
+		PRUNE=0
+		BOUNDARG=/dev/null
+	fi
+
+	if [ ! -f "$LEASE_FILE" ]; then
+		write_status "$now"
+		return 0
+	fi
+
+	build_body "$now" > "$RUN/body.new"
+	mv "$RUN/body.new" "$BODY"
+	[ -f "$RUN/seen.new" ] && mv "$RUN/seen.new" "$SEEN"
+	BASELINE=0
+
+	if ! cmp -s "$BODY" "$SAVED"; then
+		if [ -f "$RUN/urgent" ] || [ $((now - LAST_SAVE)) -ge "$SAVE_INTERVAL" ]; then
+			persist
+			log "记录已落盘，共 $(wc -l < "$BODY" | tr -d ' ') 台设备"
+		fi
+	fi
+
+	write_status "$now"
+}
+
+flush_and_exit() {
+	scan_once
+	if ! cmp -s "$BODY" "$SAVED"; then
+		persist
+	fi
+	sync
+	write_status "$(date +%s)"
+	log "停止"
+	exit 0
+}
+
+cmd_run() {
+	load_config
+	if [ "$ENABLED" = "0" ]; then
+		log "已在配置中禁用，退出"
+		exit 0
+	fi
+
+	mkdir -p "$DB_DIR" "$RUN"
+	load_state
+	LAST_SAVE=$(date +%s)
+	BASELINE=1
+
+	trap 'flush_and_exit' TERM INT
+	trap 'scan_once; sync' HUP
+
+	log "启动，租约文件 $LEASE_FILE，轮询 ${POLL}s，落盘间隔 ${SAVE_INTERVAL}s"
+	scan_once
+
+	while :; do
+		sleep "$POLL" &
+		wait $! 2>/dev/null
+		scan_once
+	done
+}
+
+cmd_list() {
+	if [ -f "$DB" ]; then cat "$DB"; else echo "（暂无记录）"; fi
+}
+
+cmd_bindings() {
+	refresh_bindings
+	cat "$BINDINGS" 2>/dev/null
+}
+
+cmd_clear() {
+	mkdir -p "$DB_DIR" "$RUN"
+	: > "$BODY"
+	: > "$SEEN"
+	printf '#saved_at\t%s\n' "$(date +%s)" > "$DB"
+	cp "$BODY" "$SAVED"
+	: > "$RUN/reload"
+	log "记录已清空"
+}
+
+cmd_status() {
+	if [ -f "$STATUS" ]; then cat "$STATUS"; else echo "未运行"; fi
+}
+
+# 现场自检：出问题时跑一次这个，把输出贴回来就能定位
+cmd_diag() {
+	echo "== 版本 =="
+	echo "版本: $(cat /usr/share/dhcp-ipwatch/version 2>/dev/null || echo 未知)"
+	echo "脚本: $0"
+	echo "时间: $(date)"
+	echo
+	echo "== 配置 =="
+	echo "enabled=$ENABLED lease_file=$LEASE_FILE poll=$POLL save_interval=$SAVE_INTERVAL"
+	echo
+	echo "== 租约文件 =="
+	if [ -f "$LEASE_FILE" ]; then
+		echo "存在，$(wc -l < "$LEASE_FILE" | tr -d ' ') 行"
+		echo "--- 前 3 行"
+		head -n 3 "$LEASE_FILE"
+	else
+		echo "不存在：$LEASE_FILE"
+	fi
+	echo
+	echo "== 绑定清单 =="
+	echo "uci show dhcp 的 host 段：$(uci -q show dhcp 2>/dev/null | grep -c '=host') 条"
+	echo "已解析 bindings：$( [ -f "$BINDINGS" ] && wc -l < "$BINDINGS" | tr -d ' ' || echo 0 ) 条（bindings.ok：$( [ -f "$RUN/bindings.ok" ] && echo 有 || echo 无 )）"
+	echo
+	echo "== 记录 =="
+	echo "db: $DB（$( [ -f "$DB" ] && wc -l < "$DB" | tr -d ' ' || echo 0 ) 行）"
+	[ -f "$DB" ] && head -n 4 "$DB"
+	[ -f "$BODY" ] && echo "内存态 body：$(wc -l < "$BODY" | tr -d ' ') 行"
+	echo
+	echo "== 进程/状态 =="
+	echo "pid 文件：$(cat "$RUN/status" 2>/dev/null | grep '^pid' | cut -f2)"
+	ps w 2>/dev/null | grep -c "[d]hcp-ipwatch"
+	cat "$STATUS" 2>/dev/null
+	echo
+	echo "== awk 试跑（当前租约 → 记录） =="
+	awk -v now="$(date +%s)" 'BEGIN{OFS="\t"} NF>=3 { gsub(/ /,"\t"); print tolower($2), $3, $4, now }' "$LEASE_FILE" 2>/dev/null | head -n 3
+}
+
+case "$1" in
+	""|run|daemon) cmd_run ;;
+	list) cmd_list ;;
+	bindings) cmd_bindings ;;
+	clear) cmd_clear ;;
+	status) cmd_status ;;
+	diag) load_config; cmd_diag ;;
+	scan) load_config; load_state; LAST_SAVE=$(date +%s); scan_once ;;
+	*)
+		echo "用法: $0 [run|list|bindings|clear|status|diag|scan]" >&2
+		exit 1
+		;;
+esac
